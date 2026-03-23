@@ -39,12 +39,12 @@ def test_api_fetch_all(requests_mock):
 
 # --- OllamaClient Tests ---
 def test_ollama_client_error(requests_mock):
-    config = {"OLLAMA_URL": "http://ollama", "MODEL": "test"}
+    config = {"OLLAMA_URL": "http://ollama", "MODEL": "test", "OLLAMA_TIMEOUT": 10, "OLLAMA_RETRIES": 0}
     client = OllamaClient(config)
     requests_mock.post("http://ollama", exc=Exception("Ollama Down"))
-    
-    result = client.ocr_image(b"fake")
-    assert "[Error:" in result
+
+    with pytest.raises(Exception, match="Ollama Down"):
+        client.ocr_image(b"fake")
 
 # --- PDFProcessor Tests ---
 def test_pdf_processor_from_text():
