@@ -1,20 +1,18 @@
 import io
 import os
-import shutil
+import re
+import sys
+import json
+import time
 import base64
 import queue
-import threading
-import json
-import requests
-import sys
-import argparse
+import shutil
 import logging
-import time
+import textwrap
+import argparse
+import threading
 import httpx
-import json
-import os
-import re
-from datetime import datetime
+import requests
 from dotenv import load_dotenv
 from pypdf import PdfReader, PdfWriter
 from reportlab.pdfgen import canvas
@@ -33,6 +31,7 @@ CONFIG = {
     "MODEL": os.getenv("MODEL", "minicpm-v:latest"),
     # Docling Config
     "DOCLING_URL": os.getenv("DOCLING_URL", "http://localhost:5001/v1alpha/convert/source"),
+    "DOCLING_TIMEOUT": int(os.getenv("DOCLING_TIMEOUT", 300)),
     "DOCLING_LANGS": os.getenv("DOCLING_LANGS", "de,en").split(","),
     "TAG_ID": int(os.getenv("TAG_ID", 1065)),
     "FAILED_TAG_ID": int(os.getenv("FAILED_TAG_ID", 1066)),
@@ -93,7 +92,8 @@ def log_to_dlq(doc_id):
 class DoclingClient:
     """Production-ready client for docling-serve v1 with Base64 sanitization"""
     def __init__(self, config):
-        self.url = config.get("DOCLING_URL", "http://localhost:5001/v1/convert/file")
+        self.url = config["DOCLING_URL"]
+        self.timeout = config["DOCLING_TIMEOUT"]
         self.ocr_engine = os.getenv("DOCLING_OCR_ENGINE", "easyocr")
         
         langs = config.get("DOCLING_LANGS", "en")
@@ -138,7 +138,7 @@ class DoclingClient:
             "parameters": json.dumps(payload)
         }
 
-        with httpx.Client(timeout=300.0) as client:
+        with httpx.Client(timeout=self.timeout) as client:
             try:
                 r = client.post(self.url, files=files, data=data)
                 
@@ -173,7 +173,9 @@ class OllamaClient:
         self.max_retries = config["OLLAMA_RETRIES"]
         try:
             with open("prompt.md", "r") as f: self.prompt = f.read()
-        except: self.prompt = "Transcribe the text in this image."
+        except (FileNotFoundError, IOError):
+            logger.warning("prompt.md not found, using default prompt.")
+            self.prompt = "Transcribe the text in this image."
 
     def ocr_image(self, img_bytes):
         b64 = base64.b64encode(img_bytes).decode("utf-8")
@@ -249,8 +251,12 @@ class CacheManager:
         with open(os.path.join(path, "meta.json"), "w") as f: json.dump({"total_pages": total_pages}, f)
     def load_from_cache(self, doc_id):
         path = self.get_doc_path(doc_id)
-        images = [open(os.path.join(path, f), "rb").read() for f in sorted(os.listdir(path)) if f.endswith(".png")]
-        with open(os.path.join(path, "meta.json"), "r") as f: meta = json.load(f)
+        images = []
+        for fname in sorted(f for f in os.listdir(path) if f.endswith(".png")):
+            with open(os.path.join(path, fname), "rb") as fh:
+                images.append(fh.read())
+        with open(os.path.join(path, "meta.json"), "r") as f:
+            meta = json.load(f)
         return images, meta["total_pages"]
     def clear_cache(self, doc_id):
         path = self.get_doc_path(doc_id)
@@ -270,12 +276,22 @@ class PDFProcessor:
     @staticmethod
     def from_text(text_pages):
         writer = PdfWriter()
+        page_width, page_height = A4  # 595.27 x 841.89 pt
+        margin = 40
+        font_size = 10
+        line_height = font_size * 1.4
+        # Helvetica 10pt: average char width ~5.5pt → usable chars per line
+        chars_per_line = int((page_width - 2 * margin) / (font_size * 0.55))
         for text in text_pages:
             buf = io.BytesIO()
             c = canvas.Canvas(buf, pagesize=A4)
-            t = c.beginText(40, 800)
-            t.setFont("Helvetica", 10)
-            for line in text.split("\n"): t.textLine(line[:100])
+            t = c.beginText(margin, page_height - margin)
+            t.setFont("Helvetica", font_size)
+            t.setLeading(line_height)
+            for raw_line in text.split("\n"):
+                wrapped = textwrap.wrap(raw_line, width=chars_per_line, break_long_words=True) if raw_line.strip() else [""]
+                for line in wrapped:
+                    t.textLine(line)
             c.drawText(t)
             c.showPage()
             c.save()
@@ -301,14 +317,17 @@ def producer(api, cache, job_queue, config_tag_id, target_id=None, force=False, 
         tracker.set_total(len(ids))
         docs_to_process = []
         for did in ids:
-            try: docs_to_process.append(api.get_document_metadata(did))
-            except: logger.error(f"Doc {did} metadata fetch failed.")
+            try:
+                docs_to_process.append(api.get_document_metadata(did))
+            except Exception as e:
+                logger.error(f"Doc {did} metadata fetch failed: {e}", exc_info=True)
     elif target_id:
         try:
             doc = api.get_document_metadata(target_id)
             tracker.set_total(1)
             docs_to_process = [doc]
-        except:
+        except Exception as e:
+            logger.error(f"Failed to fetch metadata for target doc {target_id}: {e}", exc_info=True)
             for _ in range(CONFIG["THREADS"]): job_queue.put(None)
             return
     else:
@@ -371,7 +390,8 @@ def worker(api, ocr_client, cache, job_queue):
             try:
                 fail_tags = list(set(job['tags']) | {CONFIG["TAG_ID"], CONFIG["FAILED_TAG_ID"]})
                 api.update_document(doc_id, tags=fail_tags)
-            except: pass
+            except Exception as tag_err:
+                logger.error(f"❌ Doc {doc_id}: failed to apply failure tags: {tag_err}")
             tracker.increment_done(success=False)
         finally:
             job_queue.task_done()

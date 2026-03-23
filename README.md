@@ -23,6 +23,7 @@ While I managed to get `paperless-GPT` running and working with Ollama, it consi
 * **Batch Tag Processing:** Target specific subgroups of documents using the `-tag_id` parameter.
 * **Force Override:** Use the `--force` flag to re-process documents even if they already carry the `ocr-done` tag.
 * **Logging:** Logging to the console und into a log file.
+* **Docling-serve Support:** Added support for docling-serve and its OCR engines
 
 
 ## 🛠 Installation
@@ -97,6 +98,13 @@ launchctl setenv OLLAMA_NUM_PARALLEL 8
 launchctl setenv OLLAMA_MAX_LOADED_MODELS 1
 ````
 Note I have 10 CPU cores and left some headroom. Play with these setting to get to an optimal speed. Execute the commands in the terminal, restart ollama and test the value. Once you have something that is an acceptable balance between OCR speed and computer strain, commit the values to you .bashrc or .zshrc file to make them stick.
+
+**Docling-Serve OCR:**
+Have the PDF processed by docling-serve and its OCR engines. Works with -id, -tag_id, --force...
+`python run.py --docling`
+
+Configure `DOCLING_TIMEOUT` in your `.env` to control how long the bot waits for Docling to respond (default: 300 seconds). Increase this for large or complex documents.
+`DOCLING_TIMEOUT=600`
 
 ## 5. 📝 License
 
